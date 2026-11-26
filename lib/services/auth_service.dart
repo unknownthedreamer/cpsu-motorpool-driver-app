@@ -13,8 +13,28 @@ class AuthException implements Exception {
   String toString() => message;
 }
 
+class PasswordResetResult {
+  const PasswordResetResult({this.attemptsRemaining, this.retryAfter = 0});
+  final int? attemptsRemaining;
+  final int retryAfter;
+
+  factory PasswordResetResult.fromJson(Map<String, dynamic> data) {
+    return PasswordResetResult(
+      attemptsRemaining: (data['attempts_remaining'] as num?)?.toInt(),
+      retryAfter: (data['retry_after'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class PasswordResetLimitException implements Exception {
+  const PasswordResetLimitException(this.message, this.retryAfter);
+  final String message;
+  final int retryAfter;
+}
+
 class AuthService {
-  static const String baseUrl = 'https://cpsu-motorpool-backend.onrender.com/api';
+  static const String baseUrl =
+      'https://cpsu-motorpool-backend.onrender.com/api';
   static const _storage = FlutterSecureStorage();
 
   static Future<Map<String, dynamic>> login(
@@ -36,7 +56,9 @@ class AuthService {
       throw const AuthException('Email or password is incorrect.');
     }
     if (response.statusCode == 422) {
-      throw const AuthException('Please check the email address and try again.');
+      throw const AuthException(
+        'Please check the email address and try again.',
+      );
     }
     if (response.statusCode == 429) {
       throw const AuthException(
@@ -122,7 +144,7 @@ class AuthService {
     }
   }
 
-  static Future<void> requestPasswordReset(String email) async {
+  static Future<PasswordResetResult> requestPasswordReset(String email) async {
     late final http.Response response;
     try {
       response = await http
@@ -145,14 +167,30 @@ class AuthService {
       );
     }
 
+    Map<String, dynamic> data = {};
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) data = decoded;
+    } catch (_) {
+      // A proxy may return a non-JSON error.
+    }
     if (response.statusCode == 429) {
-      throw const AuthException('Too many attempts. Please try again later.');
+      final seconds =
+          (data['retry_after'] as num?)?.toInt() ??
+          int.tryParse(response.headers['retry-after'] ?? '') ??
+          300;
+      throw PasswordResetLimitException(
+        data['message'] as String? ??
+            'Too many attempts. Please wait before trying again.',
+        seconds > 0 ? seconds : 1,
+      );
     }
     if (response.statusCode != 200) {
       throw const AuthException(
         'Unable to send the request. Please try again later.',
       );
     }
+    return PasswordResetResult.fromJson(data);
   }
 
   static Future<void> logout() => _storage.deleteAll();
