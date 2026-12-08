@@ -1,3 +1,4 @@
+import '../services/notification_updates.dart';
 import '../widgets/app_notification.dart';
 import 'dart:async';
 
@@ -8,7 +9,9 @@ import '../services/auth_service.dart';
 import '../services/notification_service.dart';
 import '../services/trip_service.dart';
 import '../services/time_format.dart';
-import '../services/notification_sound_service.dart';
+import '../services/offline_trips.dart';
+import '../services/dashboard_trip_state.dart';
+import 'offline_trips_page.dart';
 
 // ===== DRIVER DASHBOARD PAGE - START =====
 /// Main dashboard page shown after login
@@ -47,17 +50,26 @@ class _DriverDashboardState extends State<DriverDashboard>
 
   // ===== DASHBOARD STATE - START =====
   int unreadNotifications = 0;
+  final _notificationUpdates = NotificationUpdates();
   int _myTripsCount = 0;
   int _scheduledTripsCount = 0;
   int _historyCount = 0;
   String _driverName = 'Driver';
   String _driverEmail = '';
-  String _activeAction = 'Start Trip';
+  DashboardTripState? get _selectedState =>
+      _activeTrip == null ? null : DashboardTripState(_activeTrip!);
+  Future<void>? _dashboardRefresh;
+  String? _lastOfflineReceipt;
+  bool _offlineActionsPending = false;
+  bool _offlineNeedsReview = false;
   Map<String, dynamic>? _activeTrip;
   bool _isPageVisible = true;
-  bool _isRefreshRunning = false;
   bool _isNotificationCountRunning = false;
   Timer? _refreshTimer;
+  bool _canRequestTrips = false;
+  bool _checkingAssignment = false;
+  bool _offeredOffline = false;
+  DateTime? _offlineUntil;
 
   @override
   void initState() {
@@ -66,8 +78,12 @@ class _DriverDashboardState extends State<DriverDashboard>
     _loadNotificationCount();
     _loadDashboardTrips();
     _loadDriverAccount();
-    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    unawaited(_refreshTripEligibility());
+    unawaited(_syncOfflineTrips());
+    _refreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!mounted || !_isPageVisible) return;
+      unawaited(_syncOfflineTrips());
+      unawaited(_refreshTripEligibility());
       _loadDashboardTrips(background: true);
       _loadNotificationCount(background: true);
     });
@@ -77,6 +93,7 @@ class _DriverDashboardState extends State<DriverDashboard>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _isPageVisible = true;
+      unawaited(_syncOfflineTrips());
       _loadDashboardTrips(background: true);
       _loadNotificationCount(background: true);
     } else if (state == AppLifecycleState.inactive ||
@@ -93,113 +110,122 @@ class _DriverDashboardState extends State<DriverDashboard>
     super.dispose();
   }
 
-  Future<void> _loadDashboardTrips({bool background = false}) async {
-    if (_isRefreshRunning || !mounted || (background && !_isPageVisible)) {
-      return;
-    }
-    _isRefreshRunning = true;
+  Future<void> _refreshTripEligibility() async {
+    if (_checkingAssignment) return;
+    _checkingAssignment = true;
     try {
-      final trips = await TripService.getMyTrips();
-      Map<String, dynamic>? selectedTrip;
-      String selectedStatus = 'none';
-      var myTripsCount = 0;
-      var scheduledTripsCount = 0;
-      var historyCount = 0;
-
-      for (final trip in trips) {
-        final status = (trip['effective_status'] ?? trip['status'] ?? '')
-            .toString()
-            .trim()
-            .toLowerCase();
-
-        if (status != 'completed') {
-          myTripsCount++;
-        }
-        if (status == 'scheduled') {
-          scheduledTripsCount++;
-        }
-        if (status == 'completed') {
-          historyCount++;
-        }
-
-        if (status == 'active') {
-          selectedTrip = Map<String, dynamic>.from(trip);
-          selectedStatus = 'active';
-          break;
-        }
-
-        if (status == 'scheduled' && selectedStatus == 'none') {
-          selectedTrip = Map<String, dynamic>.from(trip);
-          selectedStatus = 'scheduled';
-        }
-      }
-
-      final nextAction = selectedTrip == null
-          ? 'Start Trip'
-          : _computeActiveAction(selectedTrip, selectedStatus);
-
-      if (!mounted) return;
-      final changed =
-          _myTripsCount != myTripsCount ||
-          _scheduledTripsCount != scheduledTripsCount ||
-          _historyCount != historyCount ||
-          _activeTrip != selectedTrip ||
-          _activeAction != nextAction;
-      if (!background || changed) {
-        setState(() {
-          _myTripsCount = myTripsCount;
-          _scheduledTripsCount = scheduledTripsCount;
-          _historyCount = historyCount;
-          _activeTrip = selectedTrip;
-          _activeAction = nextAction;
-        });
-      }
+      final assignment = await TripService.getMyAssignment();
+      final vehicles = assignment?['authorized_vehicles'];
+      final mayRequest = vehicles is List
+          ? vehicles.isNotEmpty
+          : assignment?['vehicle'] is Map;
+      if (mounted) setState(() => _canRequestTrips = mayRequest);
     } catch (_) {
-      if (background) return;
+      if (mounted) setState(() => _canRequestTrips = false);
     } finally {
-      _isRefreshRunning = false;
+      _checkingAssignment = false;
     }
   }
 
-  String _computeActiveAction(
-    Map<String, dynamic>? selectedTrip,
-    String selectedStatus,
-  ) {
-    if (selectedTrip == null) return 'Start Trip';
+  Future<void> _syncOfflineTrips() async {
+    if (!mounted || !_isPageVisible) return;
+    try {
+      final service = OfflineTrips.instance;
+      final result = await service.synchronize();
+      final expires = await service.readyUntil();
+      final (pending, needsReview) = await service.queueStatus();
+      final receipt = offlineRows(result?['confirmed_actions']).lastOrNull;
+      final signature = receipt == null
+          ? null
+          : "${receipt['trip_id']}:${receipt['sequence']}:${receipt['synchronized_at']}";
+      final reconciled = signature != null && signature != _lastOfflineReceipt;
+      if (!mounted) return;
+      if (_offlineUntil != expires ||
+          result != null ||
+          _offlineActionsPending != pending ||
+          _offlineNeedsReview != needsReview) {
+        setState(() {
+          _offlineUntil = expires;
+          _offlineActionsPending = pending;
+          _offlineNeedsReview = needsReview;
+          if (result != null) _offeredOffline = false;
+          if (reconciled) _lastOfflineReceipt = signature;
+        });
+      }
+      if (reconciled) await _loadDashboardTrips(afterPending: true);
+    } on OfflineTripException catch (error) {
+      if (mounted && (error.status == 401 || error.status == 403)) {
+        Navigator.of(context).pushNamedAndRemoveUntil('/login', (_) => false);
+      } else if ((error.status ?? 0) >= 500) {
+        await _offerOfflineTrips();
+      }
+    } catch (_) {
+      await _offerOfflineTrips();
+    }
+  }
 
-    final movements =
-        (selectedTrip['movements'] is List
-                ? selectedTrip['movements'] as List
-                : const [])
-            .whereType<Map>()
-            .toList();
-    final outboundMatches = movements
-        .where((item) => '${item['movement_no']}' == '1')
-        .toList();
-    final returnMatches = movements
-        .where((item) => '${item['movement_no']}' == '2')
-        .toList();
-    final outbound = outboundMatches.isEmpty ? null : outboundMatches.first;
-    final returnMovement = returnMatches.isEmpty ? null : returnMatches.first;
-    final action = selectedStatus == 'active'
-        ? ('${returnMovement?['status'] ?? ''}' == 'active'
-              ? 'End Return Trip'
-              : '${outbound?['status'] ?? ''}' == 'active'
-              ? 'End Trip'
-              : '${outbound?['status'] ?? ''}' == 'completed'
-              ? 'Start Return Trip'
-              : 'Start Trip')
-        : '${returnMovement?['status'] ?? ''}' == 'active'
-        ? 'End Return Trip'
-        : '${outbound?['status'] ?? ''}' == 'scheduled'
-        ? 'Start Trip'
-        : '${outbound?['status'] ?? ''}' == 'active'
-        ? 'End Trip'
-        : '${outbound?['status'] ?? ''}' == 'completed'
-        ? 'Start Return Trip'
-        : 'Start Trip';
+  Future<void> _offerOfflineTrips() async {
+    final expires = await OfflineTrips.instance.readyUntil();
+    if (!mounted ||
+        expires == null ||
+        _offeredOffline ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    setState(() {
+      _offeredOffline = true;
+      _offlineUntil = expires;
+      _canRequestTrips = false;
+    });
+    await _openOfflineTrips(initiallyOffline: true);
+  }
 
-    return action;
+  Future<void> _openOfflineTrips({bool initiallyOffline = false}) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => OfflineTripsPage(
+          allowEnrollment: !initiallyOffline,
+          initiallyOffline: initiallyOffline,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    await _loadDashboardTrips(afterPending: true);
+  }
+
+  Future<void> _loadDashboardTrips({
+    bool background = false,
+    bool afterPending = false,
+  }) async {
+    if (!mounted || (background && !_isPageVisible)) return;
+    final running = _dashboardRefresh;
+    if (running != null) {
+      await running;
+      if (!afterPending || !mounted) return;
+    }
+    await (_dashboardRefresh ??= _fetchDashboardTrips().whenComplete(
+      () => _dashboardRefresh = null,
+    ));
+  }
+
+  Future<void> _fetchDashboardTrips() async {
+    try {
+      final trips = await TripService.getMyTrips();
+      if (!mounted) return;
+      final selectedTrip = DashboardTripState.select(trips, DateTime.now());
+      final scheduled = trips.where(
+        (trip) => DashboardTripState(trip).approved,
+      );
+      final completed = trips.where((trip) => trip['status'] == 'completed');
+      setState(() {
+        _activeTrip = selectedTrip;
+        _myTripsCount = trips.length - completed.length;
+        _scheduledTripsCount = scheduled.length;
+        _historyCount = completed.length;
+      });
+    } catch (_) {
+      // Keep the last server-confirmed dashboard on temporary failures.
+    }
   }
 
   Future<void> _loadDriverAccount() async {
@@ -222,8 +248,9 @@ class _DriverDashboardState extends State<DriverDashboard>
   }
 
   Future<void> _loadNotificationCount({bool background = false}) async {
-    if (background &&
-        (_isNotificationCountRunning || !mounted || !_isPageVisible)) {
+    if (_isNotificationCountRunning ||
+        !mounted ||
+        (background && !_isPageVisible)) {
       return;
     }
     _isNotificationCountRunning = true;
@@ -231,10 +258,8 @@ class _DriverDashboardState extends State<DriverDashboard>
       final notifications = await NotificationService.getNotifications();
       final scope = await AuthService.getNotificationAccountScope();
       if (scope != null && scope.isNotEmpty) {
-        await NotificationSoundService.instance.observeNotifications(
-          accountScope: scope,
-          notifications: notifications,
-        );
+        final message = _notificationUpdates.observe(scope, notifications);
+        if (message != null && mounted) AppNotification.showMessage(message);
       }
       final count = notifications
           .where((item) => item['is_read'] != true)
@@ -273,6 +298,11 @@ class _DriverDashboardState extends State<DriverDashboard>
         ),
         centerTitle: true,
         actions: [
+          IconButton(
+            tooltip: 'Offline Trips',
+            icon: const Icon(Icons.cloud_sync_outlined),
+            onPressed: _openOfflineTrips,
+          ),
           // ===== NOTIFICATION ICON - START =====
           Stack(
             clipBehavior: Clip.none,
@@ -514,74 +544,78 @@ class _DriverDashboardState extends State<DriverDashboard>
                     color: Color(0xFF7C7C7C),
                   ),
                 ),
+                if (_offlineUntil case final DateTime expiry)
+                  Text(
+                    'Offline Ready until ${expiry.toUtc().add(const Duration(hours: 8)).toIso8601String().substring(0, 16).replaceFirst('T', ' ')} PHT',
+                  ),
                 const SizedBox(height: 40),
+
                 // ===== WELCOME MESSAGE SECTION - END =====
-
-                // ===== CREATE TRIP TICKET BUTTON - START =====
-                Container(
-                  width: double.infinity,
-                  height: 180,
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [green, darkGreen],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(20),
-                    boxShadow: [
-                      BoxShadow(
-                        color: green.withValues(alpha: 0.4),
-                        blurRadius: 15,
-                        offset: const Offset(0, 8),
+                if (_canRequestTrips) ...[
+                  Container(
+                    width: double.infinity,
+                    height: 180,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [green, darkGreen],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
                       ),
-                    ],
-                  ),
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: _goToAddTrip,
                       borderRadius: BorderRadius.circular(20),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Container(
-                            width: 80,
-                            height: 80,
-                            decoration: const BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: Colors.white,
+                      boxShadow: [
+                        BoxShadow(
+                          color: green.withValues(alpha: 0.4),
+                          blurRadius: 15,
+                          offset: const Offset(0, 8),
+                        ),
+                      ],
+                    ),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: _goToAddTrip,
+                        borderRadius: BorderRadius.circular(20),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 80,
+                              height: 80,
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Colors.white,
+                              ),
+                              child: const Icon(
+                                Icons.add,
+                                size: 48,
+                                color: green,
+                              ),
                             ),
-                            child: const Icon(
-                              Icons.add,
-                              size: 48,
-                              color: green,
+                            const SizedBox(height: 16),
+                            Text(
+                              'Create Trip Ticket',
+                              style: AppTypography.buttonLabel(
+                                fontSize: 20,
+                                color: Colors.white,
+                                letterSpacing: 0.3,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          Text(
-                            'Create Trip Ticket',
-                            style: AppTypography.buttonLabel(
-                              fontSize: 20,
-                              color: Colors.white,
-                              letterSpacing: 0.3,
+                            const SizedBox(height: 4),
+                            Text(
+                              'Start a new trip request',
+                              style: AppTypography.bodyStyle(
+                                fontSize: 13,
+                                color: Colors.white70,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Start a new trip request',
-                            style: AppTypography.bodyStyle(
-                              fontSize: 13,
-                              color: Colors.white70,
-                            ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
 
-                // ===== CREATE TRIP TICKET BUTTON - END =====
-                const SizedBox(height: 30),
+                  const SizedBox(height: 30),
+                ],
 
                 // ===== ACTIVE TRIPS SECTION - START =====
                 ConstrainedBox(
@@ -605,7 +639,7 @@ class _DriverDashboardState extends State<DriverDashboard>
                                 borderRadius: BorderRadius.circular(20),
                               ),
                               child: Text(
-                                _activeTrip != null ? 'IN PROGRESS' : 'ACTIVE',
+                                _selectedState?.label ?? 'TRIPS',
                                 style: AppTypography.labelCaps(
                                   color: Colors.white,
                                   fontSize: 10,
@@ -631,6 +665,14 @@ class _DriverDashboardState extends State<DriverDashboard>
                         ),
                         const SizedBox(height: 12),
 
+                        if (_offlineNeedsReview)
+                          const Text(
+                            'Needs review: open Offline Trips for details.',
+                          )
+                        else if (_offlineActionsPending)
+                          const Text(
+                            'Local trip actions are awaiting synchronization.',
+                          ),
                         if (_activeTrip == null)
                           Padding(
                             padding: EdgeInsets.only(top: 24, bottom: 24),
@@ -734,10 +776,9 @@ class _DriverDashboardState extends State<DriverDashboard>
                                     ),
                                     SizedBox(height: 4),
                                     Text(
-                                      _displayTripStatus(
-                                        _activeTrip?['status'] ??
-                                            _activeTrip?['effective_status'],
-                                      ),
+                                      _selectedState?.approved == true
+                                          ? 'APPROVED'
+                                          : _selectedState?.label ?? '',
                                       style: AppTypography.labelCaps(
                                         fontSize: 12,
                                         fontWeight: FontWeight.w700,
@@ -751,27 +792,30 @@ class _DriverDashboardState extends State<DriverDashboard>
                             ],
                           ),
                           const SizedBox(height: 16),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: ElevatedButton(
-                              onPressed: _actionAvailable()
-                                  ? _showEndTripSheet
-                                  : null,
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: green,
-                                foregroundColor: Colors.white,
-                                elevation: 0,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20,
-                                  vertical: 12,
+                          if (_departureUnavailable case final String reason)
+                            Text(reason),
+                          if (_selectedState?.action case final String action)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: ElevatedButton(
+                                onPressed: _actionAvailable()
+                                    ? _showEndTripSheet
+                                    : null,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: green,
+                                  foregroundColor: Colors.white,
+                                  elevation: 0,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 20,
+                                    vertical: 12,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
                                 ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
+                                child: Text(action),
                               ),
-                              child: Text(_activeAction),
                             ),
-                          ),
                         ],
                       ],
                     ),
@@ -978,41 +1022,23 @@ class _DriverDashboardState extends State<DriverDashboard>
   }
 
   String _activeDeparture() {
-    return PhilippineTime.format(
-      _activeTrip?['scheduled_departure']?.toString(),
-      separator: ' ',
-    );
+    final trip = _activeTrip;
+    final departure = trip == null ? null : PhilippineTime.tripDeparture(trip);
+    if (departure == null) return 'Unavailable';
+    return PhilippineTime.format(departure.toIso8601String(), separator: ' ');
   }
 
-  String _displayTripStatus(dynamic value) {
-    switch (value?.toString().trim().toLowerCase()) {
-      case 'approved':
-        return 'PENDING';
-      case 'scheduled':
-        return 'PENDING';
-      case 'active':
-        return 'IN PROGRESS';
-      case 'completed':
-        return 'COMPLETED';
-      case 'denied':
-        return 'DENIED';
-      default:
-        return 'PENDING';
-    }
+  String? get _departureUnavailable {
+    final state = _selectedState;
+    return state?.action == 'Start Trip'
+        ? OfflineTrips.departureUnavailable(state!.trip, DateTime.now())
+        : null;
   }
 
-  bool _actionAvailable() {
-    if (_activeTrip == null) return false;
-    if (_activeAction != 'Start Trip') return true;
-    final value = _activeTrip?['scheduled_departure']?.toString();
-    if (value == null || value.isEmpty) return false;
-    final departure = PhilippineTime.parse(value);
-    final pht = PhilippineTime.now();
-    return pht.year == departure.year &&
-        pht.month == departure.month &&
-        pht.day == departure.day &&
-        !pht.isBefore(departure.subtract(const Duration(minutes: 10)));
-  }
+  bool _actionAvailable() =>
+      _selectedState?.action != null &&
+      !_offlineActionsPending &&
+      _departureUnavailable == null;
 
   String get _driverFirstName {
     final name = _driverName.trim();
@@ -1022,8 +1048,10 @@ class _DriverDashboardState extends State<DriverDashboard>
 
   Future<void> _showEndTripSheet() async {
     await _loadDashboardTrips();
-    if (!mounted) return;
-    final action = _activeAction;
+    if (!mounted || !_actionAvailable()) return;
+    final action = _selectedState!.action!;
+    final tripId = int.tryParse('${_activeTrip?['id']}');
+    if (tripId == null) return;
     final result = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: Colors.white,
@@ -1084,8 +1112,13 @@ class _DriverDashboardState extends State<DriverDashboard>
 
     if (result == true && mounted) {
       try {
-        final tripId = int.tryParse('${_activeTrip?['id']}');
-        if (tripId == null) throw Exception('No active trip found');
+        if (_activeTrip?['id'].toString() != tripId.toString() ||
+            _selectedState?.action != action ||
+            !_actionAvailable()) {
+          throw StateError(
+            'This trip changed. Review its latest status and try again.',
+          );
+        }
         if (action == 'Start Trip') {
           await TripService.startTrip(tripId);
         } else if (action == 'Start Return Trip') {
@@ -1095,11 +1128,14 @@ class _DriverDashboardState extends State<DriverDashboard>
         } else {
           await TripService.endTrip(tripId);
         }
-        await _loadDashboardTrips();
+        await _loadDashboardTrips(afterPending: true);
         if (!mounted) return;
-        final message = action == 'Start Trip' || action == 'Start Return Trip'
-            ? 'Trip started successfully.'
-            : 'Trip ended. Arrival time was recorded automatically.';
+        final message = switch (action) {
+          'Start Trip' || 'Start Return Trip' => 'Trip started successfully.',
+          'End Return Trip' =>
+            'Trip completion confirmed. Keep the tracker powered on until GPS upload is confirmed.',
+          _ => 'Trip ended. Arrival time was recorded automatically.',
+        };
         AppNotification.show(context, SnackBar(content: Text(message)));
       } catch (error) {
         if (!mounted) return;
@@ -1112,8 +1148,9 @@ class _DriverDashboardState extends State<DriverDashboard>
   }
 
   /// Navigate to Notifications page
-  void _goToNotifications() {
-    Navigator.pushNamed(context, '/notifications');
+  Future<void> _goToNotifications() async {
+    await Navigator.pushNamed(context, '/notifications');
+    if (mounted) await _loadNotificationCount();
   }
 
   /// Navigate to App Settings page (TODO: Create page)

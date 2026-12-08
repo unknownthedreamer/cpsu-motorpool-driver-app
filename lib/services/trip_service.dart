@@ -3,9 +3,22 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'auth_service.dart';
+import 'offline_trips.dart';
 import 'api_config.dart';
 
 class TripService {
+  static Future<List<Map<String, dynamic>>> getSavedDestinations() async {
+    final token = await AuthService.getToken();
+    final response = await http.get(
+      ApiConfig.apiUri('saved-destinations'),
+      headers: {'Accept': 'application/json', 'Authorization': 'Bearer $token'},
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Unable to load saved destinations');
+    }
+    return (jsonDecode(response.body) as List).cast<Map<String, dynamic>>();
+  }
+
   static Future<http.Response> getTripTicket(int tripId) async {
     final token = await AuthService.getToken();
     if (token == null || token.isEmpty) {
@@ -117,6 +130,11 @@ class TripService {
   }
 
   static Future<Map<String, dynamic>> _movementAction(String path) async {
+    if (await OfflineTrips.instance.hasPending()) {
+      throw const OfflineTripException(
+        'Sync pending actions from Offline Trips first.',
+      );
+    }
     final token = await AuthService.getToken();
     if (token == null || token.isEmpty) {
       throw Exception('Authentication token not found');
@@ -147,6 +165,7 @@ class TripService {
       _movementAction('/trips/$tripId/end-return');
 
   static Future<Map<String, dynamic>> createTrip({
+    int? vehicleId,
     required String origin,
     required String destination,
     required String purpose,
@@ -167,6 +186,7 @@ class TripService {
         'Authorization': 'Bearer $token',
       },
       body: jsonEncode({
+        'vehicle_id': ?vehicleId,
         'origin': origin,
         'destination': destination,
         'purpose': purpose,

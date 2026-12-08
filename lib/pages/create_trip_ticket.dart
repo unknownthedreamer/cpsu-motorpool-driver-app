@@ -1,4 +1,5 @@
 import '../widgets/app_notification.dart';
+import '../widgets/saved_destination_picker.dart';
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
@@ -29,6 +30,7 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
   bool isLoadingAssignment = true;
   bool isSubmitting = false;
   int? vehicleId;
+  Map<int, String> authorizedVehicles = {};
   String? vehicleDisplayName;
   DateTime departureDate = DateTime.now();
   TimeOfDay departureTime = TimeOfDay.now();
@@ -44,22 +46,23 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
   Future<void> loadAssignment() async {
     try {
       final assignment = await TripService.getMyAssignment();
-      final vehicle = assignment?['vehicle'];
-      final name = vehicle is Map ? '${vehicle['name'] ?? ''}' : '';
-      final plate = vehicle is Map ? '${vehicle['plate_no'] ?? ''}' : '';
+      final vehicles = assignment?['authorized_vehicles'];
+      final options = <int, String>{};
+      for (final vehicle
+          in (vehicles is List ? vehicles : [assignment?['vehicle']])
+              .whereType<Map>()) {
+        final id = int.tryParse('${vehicle['id']}');
+        if (id == null) continue;
+        options[id] = [
+          vehicle['name'],
+          vehicle['plate_no'],
+        ].whereType<String>().where((value) => value.isNotEmpty).join(' - ');
+      }
       if (!mounted) return;
       setState(() {
-        final assignedVehicleId = int.tryParse(
-          '${assignment?['vehicle_id'] ?? (vehicle is Map ? vehicle['id'] : '')}',
-        );
-        final displayName = [
-          name,
-          plate,
-        ].where((value) => value.isNotEmpty).join(' - ');
-        vehicleId = vehicle is Map && displayName.isNotEmpty
-            ? assignedVehicleId
-            : null;
-        vehicleDisplayName = displayName;
+        authorizedVehicles = options;
+        vehicleId = options.length == 1 ? options.keys.single : null;
+        vehicleDisplayName = options[vehicleId];
         isLoadingAssignment = false;
       });
     } catch (_) {
@@ -234,11 +237,12 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
   );
 
   Widget assignedVehicle() {
-    if (isLoadingAssignment)
+    if (isLoadingAssignment) {
       return const Padding(
         padding: EdgeInsets.only(bottom: 15),
         child: LinearProgressIndicator(color: green),
       );
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 15),
       child: InputDecorator(
@@ -254,12 +258,29 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
           border: outline(),
           enabledBorder: outline(),
         ),
-        child: Text(
-          vehicleDisplayName?.isNotEmpty == true
-              ? vehicleDisplayName!
-              : 'No vehicle assigned',
-          style: const TextStyle(color: muted, fontSize: 13),
-        ),
+        child: authorizedVehicles.length > 1
+            ? DropdownButton<int>(
+                value: vehicleId,
+                isExpanded: true,
+                hint: const Text('Select an authorized vehicle'),
+                items: [
+                  for (final option in authorizedVehicles.entries)
+                    DropdownMenuItem(
+                      value: option.key,
+                      child: Text(option.value),
+                    ),
+                ],
+                onChanged: (id) => setState(() {
+                  vehicleId = id;
+                  vehicleDisplayName = authorizedVehicles[id];
+                }),
+              )
+            : Text(
+                vehicleDisplayName?.isNotEmpty == true
+                    ? vehicleDisplayName!
+                    : 'No vehicle assigned',
+                style: const TextStyle(color: muted, fontSize: 13),
+              ),
       ),
     );
   }
@@ -347,6 +368,7 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
           children: [
             assignedVehicle(),
             field('Origin', originController, Icons.trip_origin),
+            SavedDestinationPicker(controller: destinationController),
             field(
               'Destination',
               destinationController,
@@ -738,6 +760,7 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
           );
     try {
       await TripService.createTrip(
+        vehicleId: vehicleId,
         origin: originController.text.trim(),
         destination: destinationController.text.trim(),
         purpose: purposeController.text.trim(),
@@ -767,76 +790,15 @@ class _CreateTripTicketState extends State<CreateTripTicket> {
     } on ActiveTripException catch (error) {
       if (!mounted) return;
 
-      // Handle active trip validation error with detailed dialog
-      final existingTrip = error.existingTrip;
-      final destination = existingTrip?['destination']?.toString() ?? 'Unknown';
-      final status = existingTrip?['status']?.toString() ?? 'active';
-
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.info_outline, color: Colors.orange),
-              SizedBox(width: 8),
-              Text('Cannot Create Trip'),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                error.message,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'You already have an active trip:',
-                style: TextStyle(fontSize: 13, color: muted),
-              ),
-              const SizedBox(height: 8),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFF3CD),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.orange.shade300),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Destination: $destination',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Status: ${status.toUpperCase()}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Please complete or cancel your existing trip before creating a new one.',
-                style: TextStyle(fontSize: 13),
-              ),
-            ],
-          ),
+          title: const Text('Cannot Create Trip'),
+          content: Text(error.message),
           actions: [
-            ElevatedButton(
+            TextButton(
               onPressed: () => Navigator.pop(dialogContext),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: green,
-                foregroundColor: Colors.black,
-              ),
-              child: const Text('Understood'),
+              child: const Text('OK'),
             ),
           ],
         ),

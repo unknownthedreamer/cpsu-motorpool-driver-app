@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'offline_trips_page.dart';
+import '../services/offline_trips.dart';
 import 'package:http/http.dart' as http;
 
 import '../services/auth_service.dart';
@@ -83,7 +85,15 @@ class _LoginPageState extends State<LoginPage>
         return;
       }
 
-      Navigator.pushReplacementNamed(context, '/dashboard');
+      if (!await OfflineTrips.instance.isEnrolled() && mounted) {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) =>
+                const OfflineTripsPage(allowEnrollment: true, setupOnly: true),
+          ),
+        );
+      }
+      if (mounted) Navigator.pushReplacementNamed(context, '/dashboard');
     } on TimeoutException {
       if (mounted) {
         _showMessage(
@@ -183,7 +193,7 @@ class _LoginPageState extends State<LoginPage>
             child: Image.asset(
               'assets/image/cpsu logo.png',
               fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => const Icon(
+              errorBuilder: (_, _, _) => const Icon(
                 Icons.local_shipping_rounded,
                 color: Colors.white,
                 size: 30,
@@ -399,6 +409,14 @@ class _LoginPageState extends State<LoginPage>
                     ),
                   ),
                 ),
+              ),
+              TextButton.icon(
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const OfflineTripsPage()),
+                ),
+                icon: const Icon(Icons.lock_outline),
+                label: const Text('Unlock offline trips'),
               ),
               const SizedBox(height: 22),
               SizedBox(

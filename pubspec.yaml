@@ -16,6 +16,7 @@ dependencies:
 
   cupertino_icons: ^1.0.8
   http: ^1.5.0
+  crypto: ^3.0.6
   flutter_secure_storage: ^9.2.4
   open_filex: ^4.7.0
   google_fonts: 7.0.0
@@ -38,6 +39,7 @@ flutter:
   
   assets:
     - assets/image/cpsu logo.png
+    - assets/audio/mixkit-elevator-tone-2863.wav
   #   - images/a_dot_ham.jpeg
 
   # An image asset can refer to one or more resolution-specific "variants", see

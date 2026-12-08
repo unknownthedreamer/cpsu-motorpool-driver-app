@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
@@ -30,12 +31,13 @@ class _NotificationSoundSettingsState extends State<NotificationSoundSettings> {
       final scope = await AuthService.getNotificationAccountScope();
       if (scope == null || scope.isEmpty) throw StateError('Sign in first.');
       final value = await _service.initializeAccount(scope);
-      if (mounted)
+      if (mounted) {
         setState(() {
           _scope = scope;
           _preferences = value;
           _loading = false;
         });
+      }
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
@@ -57,9 +59,7 @@ class _NotificationSoundSettingsState extends State<NotificationSoundSettings> {
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Enable notification sounds'),
-          subtitle: const Text(
-            'Play tones for new movement and departure alerts.',
-          ),
+          subtitle: const Text('Play a sound for new driver inbox updates.'),
           value: _preferences.enabled,
           onChanged: (value) => _save(_preferences.copyWith(enabled: value)),
         ),
@@ -90,15 +90,32 @@ class _NotificationSoundSettingsState extends State<NotificationSoundSettings> {
                 ? null
                 : () async {
                     setState(() => _testing = true);
-                    await _service.playTestSound(_preferences.volume);
-                    if (mounted) setState(() => _testing = false);
+                    final played = await _service.playTestSound(
+                      _preferences.volume,
+                    );
+                    if (!context.mounted) return;
+                    setState(() => _testing = false);
+                    if (!played) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Unable to play the notification sound on this device.',
+                          ),
+                        ),
+                      );
+                    }
                   },
             icon: const Icon(Icons.volume_up_outlined),
             label: Text(_testing ? 'Testing...' : 'Test sound'),
           ),
         ),
         const SizedBox(height: 8),
-        const Text('Sounds play only while the app is open and active.'),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          TextButton(
+            onPressed: () => _service.enableAndroidAlerts(),
+            child: const Text('Android notification settings'),
+          ),
+        const Text('Inbox updates are checked while the app is active.'),
       ],
     );
   }
