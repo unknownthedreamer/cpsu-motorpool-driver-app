@@ -58,13 +58,14 @@ class _DriverDashboardState extends State<DriverDashboard>
   Map<String, dynamic>? _activeTrip;
   bool _isPageVisible = true;
   bool _isRefreshRunning = false;
-  bool _isNotificationCountRunning = false;
+  Future<void>? _notificationRequest;
   Timer? _refreshTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    NotificationService.inboxChanges.addListener(_inboxChanged);
     _loadNotificationCount();
     _loadDashboardTrips();
     _loadDriverAccount();
@@ -92,6 +93,7 @@ class _DriverDashboardState extends State<DriverDashboard>
   void dispose() {
     _refreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    NotificationService.inboxChanges.removeListener(_inboxChanged);
     super.dispose();
   }
 
@@ -223,33 +225,41 @@ class _DriverDashboardState extends State<DriverDashboard>
     });
   }
 
+  Future<void> _inboxChanged() async {
+    await _notificationRequest;
+    if (mounted) await _loadNotificationCount();
+  }
+
   Future<void> _loadNotificationCount({bool background = false}) async {
-    if (background &&
-        (_isNotificationCountRunning || !mounted || !_isPageVisible)) {
-      return;
-    }
-    _isNotificationCountRunning = true;
+    if (!mounted || (background && !_isPageVisible)) return;
+    await (_notificationRequest ??= _fetchNotificationCount().whenComplete(
+      () => _notificationRequest = null,
+    ));
+  }
+
+  Future<void> _fetchNotificationCount() async {
     try {
+      final version = NotificationService.inboxChanges.value;
       final notifications = await NotificationService.getNotifications();
+      if (!mounted || version != NotificationService.inboxChanges.value) return;
+      final count = notifications
+          .where((item) => item['is_read'] != true)
+          .length;
+      if (unreadNotifications != count) {
+        setState(() => unreadNotifications = count);
+      }
+
       final scope = await AuthService.getNotificationAccountScope();
-      if (scope != null && scope.isNotEmpty) {
+      if (mounted && scope != null && scope.isNotEmpty) {
         final message = _notificationUpdates.observe(scope, notifications);
-        if (message != null && mounted) AppNotification.showMessage(message);
+        if (message != null) AppNotification.showMessage(message);
         await NotificationSoundService.instance.observeNotifications(
           accountScope: scope,
           notifications: notifications,
         );
       }
-      final count = notifications
-          .where((item) => item['is_read'] != true)
-          .length;
-      if (mounted && unreadNotifications != count) {
-        setState(() => unreadNotifications = count);
-      }
-    } catch (_) {
-      if (background) return;
-    } finally {
-      _isNotificationCountRunning = false;
+    } catch (error) {
+      debugPrint('Unable to refresh notification count: $error');
     }
   }
 
@@ -954,7 +964,7 @@ class _DriverDashboardState extends State<DriverDashboard>
           borderRadius: BorderRadius.circular(10),
         ),
         child: Text(
-          count > 99 ? '99+' : '$count',
+          '$count',
           textAlign: TextAlign.center,
           style: const TextStyle(
             color: Colors.white,
@@ -1099,6 +1109,7 @@ class _DriverDashboardState extends State<DriverDashboard>
         } else {
           await TripService.endTrip(tripId);
         }
+        unawaited(_inboxChanged());
         await _loadDashboardTrips();
         if (!mounted) return;
         final message = action == 'Start Trip' || action == 'Start Return Trip'

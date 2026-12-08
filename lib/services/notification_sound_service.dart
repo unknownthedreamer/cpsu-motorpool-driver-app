@@ -34,10 +34,9 @@ class NotificationSoundService {
   );
   static final instance = NotificationSoundService();
   static const _prefix = 'notification_sounds_v1';
-  static const _minimumAlertInterval = Duration(seconds: 3);
 
   final Set<String> _seen = {};
-  DateTime? _lastPlaybackAt;
+  Future<void> _observationQueue = Future<void>.value();
   String? _account;
   bool _hasInitialSnapshot = false;
   bool _playing = false;
@@ -78,14 +77,24 @@ class NotificationSoundService {
   Future<void> observeNotifications({
     required String accountScope,
     required List<Map<String, dynamic>> notifications,
-  }) async {
+  }) {
+    final next = _observationQueue.then(
+      (_) => _observe(accountScope, notifications),
+    );
+    _observationQueue = next.catchError((Object error, StackTrace _) {
+      debugPrint('Notification sound observation failed: $error');
+    });
+    return next;
+  }
+
+  Future<void> _observe(
+    String accountScope,
+    List<Map<String, dynamic>> notifications,
+  ) async {
     await initializeAccount(accountScope);
     final fresh = notifications.where((item) {
-      final key = item['event_key']?.toString().trim().isNotEmpty == true
-          ? 'event:${item['event_key']}'
-          : 'id:${item['id']}';
-      final isNew = _seen.add(key);
-      return isNew && _hasInitialSnapshot && _isRecent(item);
+      final isNew = _seen.add(_notificationKey(item));
+      return isNew && _hasInitialSnapshot && item['is_read'] != true;
     }).toList();
     _hasInitialSnapshot = true;
     if (!_preferences.enabled ||
@@ -103,13 +112,25 @@ class NotificationSoundService {
         .toList();
     if (candidates.isEmpty) return;
     candidates.sort((a, b) => _priority(b).compareTo(_priority(a)));
-    final last = _lastPlaybackAt;
-    if (last != null && DateTime.now().difference(last) < _minimumAlertInterval)
-      return;
-    await _play(soundForNotification(candidates.first)!, _preferences.volume);
+    for (var index = 0; index < candidates.length; index++) {
+      try {
+        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+          break;
+        await _play(
+          soundForNotification(candidates[index])!,
+          _preferences.volume,
+        );
+      } catch (_) {
+        for (final pending in candidates.skip(index)) {
+          _seen.remove(_notificationKey(pending));
+        }
+        rethrow;
+      }
+    }
   }
 
   Future<bool> playTestSound(double volume) async {
+    if (_playing) return false;
     try {
       await _play(NotificationSound.scheduledDepartureReminder, volume);
       return true;
@@ -122,9 +143,9 @@ class NotificationSoundService {
   Future<void> _play(NotificationSound sound, double volume) async {
     if (_playing) return;
     _playing = true;
-    _lastPlaybackAt = DateTime.now();
     try {
-      if (defaultTargetPlatform == TargetPlatform.android) {
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
         await _androidSounds.invokeMethod<void>('play', {
           'volume': volume.clamp(0, 1).toDouble(),
           'sound': sound.name,
@@ -137,11 +158,9 @@ class NotificationSoundService {
     }
   }
 
-  bool _isRecent(Map<String, dynamic> item) {
-    final created = DateTime.tryParse(item['created_at']?.toString() ?? '');
-    return created == null ||
-        DateTime.now().difference(created.toLocal()) <=
-            const Duration(minutes: 2);
+  String _notificationKey(Map<String, dynamic> item) {
+    final eventKey = item['event_key']?.toString().trim() ?? '';
+    return eventKey.isEmpty ? 'id:${item['id']}' : 'event:$eventKey';
   }
 
   int _priority(Map<String, dynamic> item) =>

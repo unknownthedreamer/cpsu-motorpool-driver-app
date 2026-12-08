@@ -62,6 +62,7 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   // Search and pagination state
   final _searchController = TextEditingController();
   String _searchQuery = '';
+  Timer? _searchDebounce;
   int _currentPage = 1;
   int _lastPage = 1;
   int _totalRecords = 0;
@@ -97,6 +98,7 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    _searchDebounce?.cancel();
     _searchController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -288,7 +290,8 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         ? ListView.builder(
                             padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
                             itemCount: 5,
-                            itemBuilder: (context, index) => SkeletonWidgets.tripCard(),
+                            itemBuilder: (context, index) =>
+                                SkeletonWidgets.tripCard(),
                           )
                         : filteredTrips.isEmpty
                         ? _buildEmptyState()
@@ -310,9 +313,9 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _buildSearchBar() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
       child: GlassCard(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         borderRadius: 12,
         child: Row(
           children: [
@@ -322,12 +325,13 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               child: TextField(
                 controller: _searchController,
                 onChanged: (value) {
-                  // Debounce search - wait 500ms after user stops typing
-                  Future.delayed(const Duration(milliseconds: 500), () {
-                    if (_searchController.text == value) {
-                      _onSearchChanged(value);
-                    }
-                  });
+                  _searchDebounce?.cancel();
+                  _searchDebounce = Timer(
+                    const Duration(milliseconds: 500),
+                    () {
+                      if (mounted) _onSearchChanged(value);
+                    },
+                  );
                 },
                 decoration: const InputDecoration(
                   hintText: 'Search trips...',
@@ -336,16 +340,20 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     color: AppColors.mutedDark,
                   ),
                   border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  filled: false,
                   isDense: true,
                   contentPadding: EdgeInsets.zero,
                 ),
-                style: const TextStyle(fontSize: 14),
+                style: const TextStyle(fontSize: 14, color: textColor),
               ),
             ),
             if (_searchQuery.isNotEmpty)
               IconButton(
                 icon: const Icon(Icons.clear, size: 18),
                 onPressed: () {
+                  _searchDebounce?.cancel();
                   _searchController.clear();
                   _onSearchChanged('');
                 },

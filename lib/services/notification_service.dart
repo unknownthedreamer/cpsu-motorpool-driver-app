@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 
 import 'package:http/http.dart' as http;
 
@@ -6,6 +7,7 @@ import 'auth_service.dart';
 import 'api_config.dart';
 
 class NotificationService {
+  static final inboxChanges = ValueNotifier(0);
   static Future<List<Map<String, dynamic>>> getNotifications() async {
     final token = await AuthService.getToken();
     if (token == null || token.isEmpty) {
@@ -41,6 +43,7 @@ class NotificationService {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception('Unable to mark notification as read');
     }
+    inboxChanges.value++;
   }
 
   static Future<void> deleteNotification(int id) async {
@@ -55,6 +58,7 @@ class NotificationService {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception('Unable to delete notification');
     }
+    inboxChanges.value++;
   }
 
   static Future<int> getUnreadCount() async {
@@ -80,7 +84,10 @@ class NotificationService {
     final notifications = await getNotifications();
     final matchingNotifications = notifications.where((notification) {
       final notificationTripId = notification['trip_id']?.toString();
-      return notificationTripId == tripId && notification['is_read'] != true;
+      final eventKey = notification['event_key']?.toString() ?? '';
+      return notificationTripId == tripId &&
+          notification['is_read'] != true &&
+          !eventKey.startsWith('trip-action:');
     });
 
     await Future.wait(
