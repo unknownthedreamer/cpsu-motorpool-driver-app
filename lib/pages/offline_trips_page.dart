@@ -49,9 +49,11 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
   OfflineRow? _tracking;
   int? _trackedTrip;
   String? _message;
+  String? _connectionError;
   bool _enrolled = true;
   bool _checkingEnrollment = false;
   bool _busy = false;
+  bool _showPassphrase = false;
   bool _confirming = false;
   bool _syncing = false;
   bool _foreground = true;
@@ -135,6 +137,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
     if (!mounted) return;
     _passphrase.clear();
     setState(() {
+      _showPassphrase = false;
       _account = account;
       _data = data;
       _enrolled = true;
@@ -189,7 +192,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
       if (result != null && mounted) {
         setState(() {
           _cacheState = OfflineCacheState.fresh;
-          _message = null;
+          _connectionError = null;
         });
         if (_trackedTrip case final int trip) await _showTracking(trip);
       }
@@ -201,7 +204,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
       }
       setState(() {
         _cacheState = OfflineCacheState.refreshFailed;
-        _message = error.status == 429
+        _connectionError = error.status == 429
             ? 'Sync paused by the server. It will retry automatically.'
             : error.message;
       });
@@ -374,9 +377,79 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
         onPressed: _busy || !authorized || reason != null
             ? null
             : () => _record(trip['id'] as int, sequence),
-        child: Text(OfflineTrips.actions[sequence]!),
+        child: Text(
+          sequence == 2 ? 'Mark as Arrived' : OfflineTrips.actions[sequence]!,
+        ),
       ),
     ];
+  }
+
+  Widget _connectivityBanner() {
+    final unavailable =
+        _offline || _cacheState == OfflineCacheState.refreshFailed;
+    final theme = Theme.of(context);
+    final detail = _cacheState == OfflineCacheState.refreshFailed
+        ? _connectionError
+        : null;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: unavailable
+            ? theme.colorScheme.error.withValues(alpha: 0.06)
+            : AppColors.mint.withValues(alpha: 0.24),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+        child: Row(
+          children: [
+            Icon(
+              unavailable ? Icons.cloud_off_outlined : Icons.cloud_outlined,
+              size: 18,
+              color: AppColors.mutedDark,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    unavailable ? 'Connection unavailable' : _cacheState.label,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                  if (unavailable)
+                    Text(
+                      _foreground
+                          ? 'Showing saved trips. Retrying automatically.'
+                          : 'Showing saved trips. Retries resume when you return.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                ],
+              ),
+            ),
+            if (detail != null)
+              IconButton(
+                tooltip: 'Connection details',
+                icon: const Icon(Icons.info_outline, size: 18),
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title: const Text('Connection details'),
+                    content: Text(detail),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('Close'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              const SizedBox(width: 8),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _tripCard(OfflineRow trip, List<OfflineRow> queue, bool primary) {
@@ -392,15 +465,56 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                "Trip #${trip['id']}",
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: AppColors.mint.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    status,
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           Text(
             "${trip['destination'] ?? 'Destination unavailable'}",
             style: Theme.of(context).textTheme.titleLarge,
           ),
-          Text("Trip #${trip['id']} / $status"),
-          if (vehicle is Map)
-            Text(
-              "${vehicle['name'] ?? vehicle['plate_no'] ?? 'Vehicle unavailable'}",
+          if (vehicle is Map) ...[
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                const Icon(
+                  Icons.directions_car_outlined,
+                  size: 16,
+                  color: AppColors.mutedDark,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    "${vehicle['name'] ?? vehicle['plate_no'] ?? 'Vehicle unavailable'}",
+                  ),
+                ),
+              ],
             ),
+          ],
           if (trip['purpose'] != null) Text("${trip['purpose']}"),
           if (departure != null)
             Text('Scheduled departure: ${_time(departure)}'),
@@ -412,7 +526,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
           ],
           ExpansionTile(
             tilePadding: EdgeInsets.zero,
-            title: const Text('Trip details'),
+            title: const Text('View trip details'),
             children: [
               Text(_tripDetails(trip, queue)),
               if (!primary && sequence != null)
@@ -464,7 +578,10 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: const Text('Offline Trips'),
+        title: Text(
+          'Offline Trips',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
         backgroundColor: AppColors.glassFill,
       ),
       body: ShellAtmosphere(
@@ -497,11 +614,24 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
                           const SizedBox(height: 12),
                           TextField(
                             controller: _passphrase,
-                            obscureText: true,
+                            obscureText: !_showPassphrase,
                             autocorrect: false,
                             enableSuggestions: false,
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               labelText: 'Offline passphrase',
+                              suffixIcon: IconButton(
+                                tooltip: _showPassphrase
+                                    ? 'Hide passphrase'
+                                    : 'Show passphrase',
+                                icon: Icon(
+                                  _showPassphrase
+                                      ? Icons.visibility_off_outlined
+                                      : Icons.visibility_outlined,
+                                ),
+                                onPressed: () => setState(
+                                  () => _showPassphrase = !_showPassphrase,
+                                ),
+                              ),
                             ),
                             onSubmitted: (_) {
                               if (!_busy && !_checkingEnrollment) {
@@ -526,14 +656,16 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
                       ),
                     )
                   else ...[
-                    Text(
-                      _cacheState.label,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    if (_cacheState.warning case final String warning)
-                      Text(warning),
-                    const SizedBox(height: 12),
+                    _connectivityBanner(),
+                    const SizedBox(height: 16),
                     if (_busy) const LinearProgressIndicator(),
+                    if (selected != null) ...[
+                      Text(
+                        'Current trip',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 6),
+                    ],
                     if (selected != null)
                       _tripCard(selected, queue, true)
                     else
@@ -558,11 +690,18 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
                     if (_syncing) const LinearProgressIndicator(),
                     ExpansionTile(
                       tilePadding: EdgeInsets.zero,
-                      title: Text('Trip action sync: $syncLabel'),
+                      leading: const Icon(Icons.sync_outlined, size: 20),
+                      title: const Text('Trip synchronization'),
                       subtitle: Text(
-                        '${queue.length} pending / $review need review',
+                        review > 0 ? 'Needs review' : syncLabel,
+                        style: review > 0 || syncLabel == 'Failed'
+                            ? TextStyle(
+                                color: Theme.of(context).colorScheme.error,
+                              )
+                            : null,
                       ),
                       children: [
+                        Text('${queue.length} pending / $review need review'),
                         Text(
                           "Last cache update: ${_time(data['last_sync_at'])}",
                         ),
@@ -608,6 +747,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
                       ),
                     ExpansionTile(
                       tilePadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.history, size: 20),
                       title: const Text('Saved trip history'),
                       children: [
                         if (history.isEmpty)
@@ -641,13 +781,22 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
                           ),
                       ],
                     ),
-                    if (_trackedTrip != null) ...[
-                      Text(
-                        'Tracker status for trip #$_trackedTrip',
-                        style: Theme.of(context).textTheme.titleMedium,
+                    if ((_trackedTrip ?? selected?['id'])
+                        case final int trackerTrip)
+                      ExpansionTile(
+                        key: ValueKey((trackerTrip, _trackedTrip != null)),
+                        tilePadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.sensors_outlined, size: 20),
+                        title: const Text('Tracker status'),
+                        subtitle: Text('Trip #$trackerTrip'),
+                        initiallyExpanded: _trackedTrip != null,
+                        onExpansionChanged: (expanded) {
+                          if (expanded && _trackedTrip != trackerTrip) {
+                            unawaited(_showTracking(trackerTrip));
+                          }
+                        },
+                        children: [_trackerDetails()],
                       ),
-                      _trackerDetails(),
-                    ],
                     if (offlineRows(data['notifications']).isNotEmpty)
                       ExpansionTile(
                         tilePadding: EdgeInsets.zero,
