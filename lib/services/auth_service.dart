@@ -15,6 +15,12 @@ class AuthException implements Exception {
   String toString() => message;
 }
 
+class PasswordResetCooldown extends AuthException {
+  const PasswordResetCooldown(this.seconds)
+    : super('Please wait before requesting another link.');
+  final int seconds;
+}
+
 class AuthService {
   static String get baseUrl => ApiConfig.apiBaseUrl;
   static const _storage = FlutterSecureStorage();
@@ -142,7 +148,7 @@ class AuthService {
     }
   }
 
-  static Future<void> requestPasswordReset(String email) async {
+  static Future<int> requestPasswordReset(String email) async {
     late final http.Response response;
     try {
       response = await http
@@ -165,14 +171,24 @@ class AuthService {
       );
     }
 
+    final headerDelay = int.tryParse(response.headers['retry-after'] ?? '');
+    int? bodyDelay;
+    try {
+      final body = jsonDecode(response.body);
+      if (body is Map) bodyDelay = int.tryParse('${body['retry_after']}');
+    } on FormatException {
+      // The server can rate-limit without returning a JSON body.
+    }
+    final delay = headerDelay ?? bodyDelay;
     if (response.statusCode == 429) {
-      throw const AuthException('Too many attempts. Please try again later.');
+      throw PasswordResetCooldown((delay ?? 60).clamp(1, 86400));
     }
     if (response.statusCode != 200) {
       throw const AuthException(
         'Unable to send the request. Please try again later.',
       );
     }
+    return (delay ?? 0).clamp(0, 86400);
   }
 
   static Future<void> logout() async {

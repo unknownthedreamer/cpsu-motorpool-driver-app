@@ -189,4 +189,17 @@ void main() {
       }),
     );
   });
+  test('iOS foreground uses the same sound channel once', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final service = NotificationSoundService();
+    Future<void> observe(List<Map<String, dynamic>> rows) =>
+        service.observeNotifications(
+          accountScope: 'driver@example.test',
+          notifications: rows,
+        );
+    await observe([]);
+    await observe([item(7)]);
+    await observe([item(7)]);
+    expect(calls.map((call) => call.method), ['play']);
+  });
 }

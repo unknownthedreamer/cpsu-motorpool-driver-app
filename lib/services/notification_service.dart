@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 
 import 'package:http/http.dart' as http;
 
@@ -8,6 +9,7 @@ import 'api_config.dart';
 import 'notification_sound_service.dart';
 
 class NotificationService {
+  static final inboxChanges = ValueNotifier(0);
   static const _reuseFor = Duration(seconds: 5);
   static const _timeout = Duration(seconds: 10);
   static String? _snapshotToken;
@@ -135,6 +137,7 @@ class NotificationService {
       throw Exception('Unable to mark notification as read');
     }
     _invalidate();
+    inboxChanges.value++;
   }
 
   static Future<void> deleteNotification(int id) async {
@@ -155,6 +158,7 @@ class NotificationService {
       throw Exception('Unable to delete notification');
     }
     _invalidate();
+    inboxChanges.value++;
   }
 
   static Future<int> getUnreadCount() async {
@@ -180,7 +184,10 @@ class NotificationService {
     final notifications = await getNotifications();
     final matchingNotifications = notifications.where((notification) {
       final notificationTripId = notification['trip_id']?.toString();
-      return notificationTripId == tripId && notification['is_read'] != true;
+      return notificationTripId == tripId &&
+          notification['is_read'] != true &&
+          !(notification['event_key']?.toString().startsWith('trip-action:') ??
+              false);
     });
 
     await Future.wait(

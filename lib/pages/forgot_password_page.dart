@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
@@ -21,6 +23,32 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
   late final Animation<Offset> _slide;
   bool _isLoading = false;
   bool _submitted = false;
+  final _retryUntil = <String, DateTime>{};
+  Timer? _clock;
+  String get _email => _emailController.text.trim().toLowerCase();
+  int get _remaining {
+    final until = _retryUntil[_email];
+    if (until == null) return 0;
+    return (until.difference(DateTime.now()).inMilliseconds / 1000)
+        .ceil()
+        .clamp(0, 86400);
+  }
+
+  void _setCooldown(String email, int seconds) {
+    if (seconds <= 0) return;
+    _retryUntil[email] = DateTime.now().add(Duration(seconds: seconds));
+    _clock ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(
+        () =>
+            _retryUntil.removeWhere((_, time) => !time.isAfter(DateTime.now())),
+      );
+      if (_retryUntil.isEmpty) {
+        _clock?.cancel();
+        _clock = null;
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -39,13 +67,16 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
 
   @override
   void dispose() {
+    _clock?.cancel();
     _enterController.dispose();
     _emailController.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
-    if (_isLoading || !_formKey.currentState!.validate()) return;
+    if (_isLoading || _remaining > 0 || !_formKey.currentState!.validate()) {
+      return;
+    }
 
     FocusScope.of(context).unfocus();
     setState(() {
@@ -53,10 +84,16 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
       _submitted = false;
     });
 
+    final email = _email;
     try {
-      await AuthService.requestPasswordReset(_emailController.text.trim());
+      final delay = await AuthService.requestPasswordReset(email);
       if (!mounted) return;
-      setState(() => _submitted = true);
+      setState(() {
+        _setCooldown(email, delay);
+        _submitted = _email == email;
+      });
+    } on PasswordResetCooldown catch (error) {
+      if (mounted) setState(() => _setCooldown(email, error.seconds));
     } on AuthException catch (error) {
       if (mounted) {
         AppNotification.showMessage(error.message, isError: true);
@@ -76,6 +113,17 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      bottomNavigationBar: _remaining > 0
+          ? SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  'Try again in $_remaining seconds',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+          : null,
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -162,6 +210,8 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
                               const SizedBox(height: 8),
                               TextFormField(
                                 controller: _emailController,
+                                onChanged: (_) =>
+                                    setState(() => _submitted = false),
                                 keyboardType: TextInputType.emailAddress,
                                 textInputAction: TextInputAction.done,
                                 autofillHints: const [AutofillHints.email],
@@ -213,12 +263,15 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
                                     color: const Color(0xFFEAF6EE),
                                     borderRadius: BorderRadius.circular(12),
                                     border: Border.all(
-                                      color: AppColors.primary.withValues(alpha: 0.3),
+                                      color: AppColors.primary.withValues(
+                                        alpha: 0.3,
+                                      ),
                                       width: 1,
                                     ),
                                   ),
                                   child: Row(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
                                       Container(
                                         padding: const EdgeInsets.all(6),
@@ -235,7 +288,8 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
                                       const SizedBox(width: 12),
                                       Expanded(
                                         child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
                                           children: [
                                             Text(
                                               'Email sent!',
@@ -266,7 +320,9 @@ class _ForgotPasswordPageState extends State<ForgotPasswordPage>
                                 width: double.infinity,
                                 height: 50,
                                 child: ElevatedButton(
-                                  onPressed: _isLoading ? null : _submit,
+                                  onPressed: _isLoading || _remaining > 0
+                                      ? null
+                                      : _submit,
                                   child: Text(
                                     _submitted
                                         ? 'Send another link'

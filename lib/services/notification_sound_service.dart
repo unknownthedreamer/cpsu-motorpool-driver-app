@@ -126,7 +126,9 @@ class NotificationSoundService {
           // Browser autoplay may require the user to test the sound first.
           return;
         }
-      } else if (defaultTargetPlatform == TargetPlatform.android && !kIsWeb) {
+      } else if (!kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.android ||
+              (foreground && defaultTargetPlatform == TargetPlatform.iOS))) {
         try {
           if (!foreground) {
             final posted = await _android.invokeMethod<bool>('post', {

@@ -61,4 +61,35 @@ void main() {
       );
     },
   );
+  test(
+    'forgot password uses backend cooldown without exposing account existence',
+    () async {
+      var count = 0;
+      await http.runWithClient(
+        () async {
+          expect(
+            await AuthService.requestPasswordReset('test@example.test'),
+            300,
+          );
+          await expectLater(
+            AuthService.requestPasswordReset('test@example.test'),
+            throwsA(
+              isA<PasswordResetCooldown>().having(
+                (error) => error.seconds,
+                'seconds',
+                45,
+              ),
+            ),
+          );
+        },
+        () => MockClient((request) async {
+          expect(request.url, ApiConfig.apiUri('password/forgot'));
+          expect(request.headers.containsKey('Authorization'), false);
+          return ++count == 1
+              ? http.Response('{"retry_after":300}', 200)
+              : http.Response('', 429, headers: {'retry-after': '45'});
+        }),
+      );
+    },
+  );
 }

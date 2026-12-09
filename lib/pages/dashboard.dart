@@ -75,6 +75,7 @@ class _DriverDashboardState extends State<DriverDashboard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    NotificationService.inboxChanges.addListener(_loadNotificationCount);
     _loadNotificationCount();
     _loadDashboardTrips();
     _loadDriverAccount();
@@ -106,6 +107,7 @@ class _DriverDashboardState extends State<DriverDashboard>
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    NotificationService.inboxChanges.removeListener(_loadNotificationCount);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

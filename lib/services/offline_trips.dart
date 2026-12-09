@@ -159,6 +159,51 @@ class OfflineTrips {
     return jsonDecode(response.body);
   }
 
+  Future<void> cacheCompletedTrips(List<OfflineRow> trips, String token) =>
+      _serial(() async {
+        final email = await _account();
+        if (email == null || await AuthService.getToken() != token) return;
+        final data = await _read(email);
+        if (data == null || await AuthService.getToken() != token) return;
+        final history = offlineRows(data['confirmed_trips']);
+        for (final trip in trips.reversed) {
+          if (trip['status'] != 'completed' || trip['id'] is! int) continue;
+          _rememberCompletion(history, trip['id'] as int, trip);
+        }
+        data['confirmed_trips'] = history;
+        await _save(email, data);
+      });
+
+  static void _rememberCompletion(
+    List<OfflineRow> history,
+    int id,
+    OfflineRow trip, {
+    Object? occurred,
+  }) {
+    final movements = offlineRows(trip['movements']);
+    final outbound = movements
+        .where((row) => row['movement_no'] == 1)
+        .firstOrNull;
+    final returning = movements
+        .where((row) => row['movement_no'] == 2)
+        .firstOrNull;
+    final vehicle = trip['vehicle'];
+    final prior = history.where((row) => row['trip_id'] == id).firstOrNull;
+    history.removeWhere((row) => row['trip_id'] == id);
+    history.add({
+      ...?prior,
+      'trip_id': id,
+      if (trip['destination'] != null) 'destination': trip['destination'],
+      if (trip['purpose'] != null) 'purpose': trip['purpose'],
+      if (vehicle is Map) 'vehicle': vehicle['name'] ?? vehicle['plate_no'],
+      if (outbound?['actual_departure_at'] != null)
+        'started_at': outbound?['actual_departure_at'],
+      if ((occurred ?? returning?['actual_arrival_at']) case final Object time)
+        'occurred_at': time,
+    });
+    if (history.length > 20) history.removeAt(0);
+  }
+
   Future<bool> isEnrolled() async {
     final email = await _account();
     return email != null && await _read(email) != null;
@@ -459,12 +504,15 @@ class OfflineTrips {
             );
           }
           if (action['sequence'] == 4) {
-            confirmed.removeWhere((row) => row['trip_id'] == action['trip_id']);
-            confirmed.add({
-              'trip_id': action['trip_id'],
-              'occurred_at': action['occurred_at'],
-            });
-            if (confirmed.length > 20) confirmed.removeAt(0);
+            final cachedTrip = offlineRows(
+              data['trips'],
+            ).where((row) => row['id'] == action['trip_id']).firstOrNull;
+            _rememberCompletion(
+              confirmed,
+              action['trip_id'] as int,
+              cachedTrip ?? {},
+              occurred: action['occurred_at'],
+            );
           }
           final acceptedTrip = receipt['trip'];
           if (acceptedTrip is Map) {

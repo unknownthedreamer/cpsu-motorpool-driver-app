@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../services/offline_trips.dart';
+import '../services/dashboard_trip_state.dart';
+import '../theme/app_theme.dart';
 
 enum OfflineCacheState {
   checking('Checking connection'),
@@ -25,11 +27,13 @@ class OfflineTripsPage extends StatefulWidget {
     this.allowEnrollment = false,
     this.setupOnly = false,
     this.initiallyOffline = false,
+    this.service,
   });
 
   final bool allowEnrollment;
   final bool setupOnly;
   final bool initiallyOffline;
+  final OfflineTrips? service;
 
   @override
   State<OfflineTripsPage> createState() => _OfflineTripsPageState();
@@ -37,7 +41,7 @@ class OfflineTripsPage extends StatefulWidget {
 
 class _OfflineTripsPageState extends State<OfflineTripsPage>
     with WidgetsBindingObserver {
-  final _service = OfflineTrips.instance;
+  OfflineTrips get _service => widget.service ?? OfflineTrips.instance;
   final _passphrase = TextEditingController();
   Timer? _timer;
   String? _account;
@@ -48,6 +52,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
   bool _enrolled = true;
   bool _checkingEnrollment = false;
   bool _busy = false;
+  bool _confirming = false;
   bool _syncing = false;
   bool _foreground = true;
   OfflineCacheState _cacheState = OfflineCacheState.checking;
@@ -94,6 +99,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
   bool get _creating => widget.allowEnrollment && !_enrolled;
 
   Future<void> _run(Future<void> Function() operation) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _message = null;
@@ -112,6 +118,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
   }
 
   Future<void> _open() => _run(() async {
+    FocusScope.of(context).unfocus();
     final passphrase = _passphrase.text;
     final account = _creating
         ? await _service.enroll(passphrase)
@@ -135,19 +142,48 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
     unawaited(_sync(refresh: true));
   });
 
-  Future<void> _record(int trip, int sequence) => _run(() async {
-    final account = _account!;
-    await _service.record(account, trip, sequence);
-    final data = await _service.view(account);
-    if (!mounted) return;
-    setState(() => _data = data);
-    unawaited(_sync());
-  });
+  Future<void> _record(int trip, int sequence) async {
+    if (_busy || _confirming) return;
+    if (sequence == 2 || sequence == 4) {
+      _confirming = true;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(sequence == 2 ? 'Confirm arrival' : 'Complete trip?'),
+          content: Text(
+            sequence == 2
+                ? 'Record your arrival at the destination.'
+                : 'Record your return and complete this trip.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Confirm'),
+            ),
+          ],
+        ),
+      );
+      _confirming = false;
+      if (confirmed != true || !mounted) return;
+    }
+    await _run(() async {
+      final account = _account!;
+      await _service.record(account, trip, sequence);
+      final data = await _service.view(account);
+      if (!mounted) return;
+      setState(() => _data = data);
+      unawaited(_sync());
+    });
+  }
 
   Future<void> _sync({bool refresh = false}) async {
     final account = _account;
     if (account == null || _syncing || !_foreground) return;
-    _syncing = true;
+    setState(() => _syncing = true);
     try {
       final result = await _service.synchronize(refresh: refresh);
       if (result != null && mounted) {
@@ -178,7 +214,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
         setState(() => _cacheState = OfflineCacheState.refreshFailed);
       }
     } finally {
-      _syncing = false;
+      if (mounted) setState(() => _syncing = false);
       if (mounted) {
         try {
           final data = await _service.view(account);
@@ -302,6 +338,13 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
     final vehicle = trip['vehicle'] as Map?;
     final (outbound, returning) = OfflineTrips.effectiveLegs(trip, queue);
     final departure = OfflineTrips.scheduledTime(trip['scheduled_departure']);
+    final movements = offlineRows(trip['movements']);
+    final start = movements
+        .where((row) => row['movement_no'] == 1)
+        .firstOrNull?['actual_departure_at'];
+    final end = movements
+        .where((row) => row['movement_no'] == 2)
+        .firstOrNull?['actual_arrival_at'];
     return [
       "Trip #${trip['id']} · Server: ${trip['status']}",
       if (vehicle != null) "${vehicle['name']} · ${vehicle['plate_no']}",
@@ -310,6 +353,8 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
       if (trip['destination_latitude'] != null &&
           trip['destination_longitude'] != null)
         "Destination pin: ${trip['destination_latitude']}, ${trip['destination_longitude']}",
+      if (start != null) 'Started: ${_time(start)}',
+      if (end != null) 'Completed: ${_time(end)}',
       'Outbound: $outbound',
       'Return: $returning',
     ].join('\n');
@@ -325,7 +370,7 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
         const Text('Offline authorization is unavailable for this trip.')
       else if (reason != null)
         Text(reason),
-      OutlinedButton(
+      FilledButton(
         onPressed: _busy || !authorized || reason != null
             ? null
             : () => _record(trip['id'] as int, sequence),
@@ -334,122 +379,295 @@ class _OfflineTripsPageState extends State<OfflineTripsPage>
     ];
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final data = _data;
-    final queue = offlineRows(data?['queue']);
-    final confirmed = offlineRows(data?['confirmed_trips']);
-    final trips = offlineRows(data?['trips']);
-    return Scaffold(
-      appBar: AppBar(title: const Text('Offline Trips')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
+  Widget _tripCard(OfflineRow trip, List<OfflineRow> queue, bool primary) {
+    final vehicle = trip['vehicle'];
+    final departure = OfflineTrips.scheduledTime(trip['scheduled_departure']);
+    final (outbound, returning) = OfflineTrips.effectiveLegs(trip, queue);
+    final status = queue.any((row) => row['trip_id'] == trip['id'])
+        ? '$outbound / $returning'
+        : DashboardTripState(trip).label;
+    final sequence = OfflineTrips.next(trip, queue);
+    return GlassCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (_message != null)
+          Text(
+            "${trip['destination'] ?? 'Destination unavailable'}",
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          Text("Trip #${trip['id']} / $status"),
+          if (vehicle is Map)
             Text(
-              _message!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+              "${vehicle['name'] ?? vehicle['plate_no'] ?? 'Vehicle unavailable'}",
             ),
-          if (data == null) ...[
-            Text(
-              _creating
-                  ? 'Set a separate offline passphrase of at least 10 characters to unlock cached trips and record actions without internet.'
-                  : 'Enter your offline passphrase. First-time setup requires signing in online.',
-            ),
-            TextField(
-              controller: _passphrase,
-              decoration: const InputDecoration(
-                labelText: 'Offline passphrase',
-              ),
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              onSubmitted: (_) {
-                if (!_busy && !_checkingEnrollment) unawaited(_open());
-              },
-            ),
-            FilledButton(
-              onPressed: _busy || _checkingEnrollment ? null : _open,
-              child: Text(_creating ? 'Enable offline access' : 'Unlock trips'),
-            ),
-          ] else ...[
-            Text(_cacheState.label),
-            Text(
-              "Last successful cache update: ${_time(data['last_sync_at'])}",
-            ),
-            if (_cacheState.warning case final String warning) Text(warning),
-            Text("Offline access expires ${_time(data['expires_at'])}"),
-            Text("Driver: ${data['driver_name']}"),
-            if (trips.isEmpty)
-              const ListTile(title: Text('No cached assigned trips')),
-            for (final trip in trips) ...[
-              ListTile(
-                title: Text("${trip['origin']} to ${trip['destination']}"),
-                subtitle: Text(_tripDetails(trip, queue)),
-              ),
-              if (_departureReminder(trip, queue) case final String reminder)
-                Text(reminder),
-              if (OfflineTrips.next(trip, queue) case final int sequence)
+          if (trip['purpose'] != null) Text("${trip['purpose']}"),
+          if (departure != null)
+            Text('Scheduled departure: ${_time(departure)}'),
+          if (_departureReminder(trip, queue) case final String reminder)
+            Text(reminder),
+          if (primary && sequence != null) ...[
+            const SizedBox(height: 12),
+            ..._actionControls(trip, sequence),
+          ],
+          ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            title: const Text('Trip details'),
+            children: [
+              Text(_tripDetails(trip, queue)),
+              if (!primary && sequence != null)
                 ..._actionControls(trip, sequence),
               TextButton(
                 onPressed: () => _showTracking(trip['id'] as int),
                 child: const Text('Tracker status'),
               ),
             ],
-            const Divider(),
-            Text('${queue.length} trip actions awaiting sync'),
-            for (final action in queue)
-              ListTile(
-                title: Text(
-                  "Trip #${action['trip_id']} · ${OfflineTrips.actions[action['sequence']]}",
-                ),
-                subtitle: Text(
-                  action['status'] == 'review'
-                      ? "Needs review: ${action['review_reason']} Contact your administrator."
-                      : "Saved on this phone · ${_time(action['occurred_at'])}",
-                ),
-              ),
-            if (queue.any((row) => row['sequence'] == 4))
-              const Text(
-                'Trip completion is pending. Keep the tracker powered on until GPS upload is confirmed.',
-              ),
-            for (final trip in confirmed.reversed.take(3))
-              ListTile(
-                title: Text("Trip #${trip['trip_id']} completion confirmed"),
-                trailing: TextButton(
-                  onPressed: () => _showTracking(trip['trip_id'] as int),
-                  child: const Text('Tracker status'),
-                ),
-              ),
-            for (final action in offlineRows(
-              data['confirmed_actions'],
-            ).reversed.take(8))
-              ListTile(
-                title: Text(
-                  "Trip #${action['trip_id']} - ${OfflineTrips.actions[action['sequence']]} synchronized",
-                ),
-                subtitle: Text(
-                  "Occurred: ${_time(action['occurred_at'])}\n"
-                  "${action['receipt_at'] == null ? 'Synced on this device' : 'Server received'}: "
-                  "${_time(action['receipt_at'] ?? action['synchronized_at'])}",
-                ),
-              ),
-            if (_trackedTrip != null) ...[
-              const Divider(),
-              Text('Tracker status for trip #$_trackedTrip'),
-              _trackerDetails(),
-            ],
-            if (offlineRows(data['notifications']).isNotEmpty) ...[
-              const Divider(),
-              const Text('Cached server notifications'),
-              for (final notice in offlineRows(data['notifications']))
-                ListTile(
-                  title: Text("${notice['message']}"),
-                  subtitle: Text(_time(notice['created_at'])),
-                ),
-            ],
-          ],
+          ),
         ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = _data;
+    final queue = offlineRows(data?['queue']);
+    final actions = offlineRows(data?['confirmed_actions']);
+    final history = offlineRows(data?['confirmed_trips']).reversed;
+    final trips = offlineRows(data?['trips']);
+    final locallyStarted = trips
+        .where(
+          (trip) =>
+              queue.any(
+                (row) =>
+                    row['trip_id'] == trip['id'] && row['status'] != 'review',
+              ) &&
+              (OfflineTrips.next(trip, queue) ?? 0) > 1,
+        )
+        .firstOrNull;
+    final selected =
+        locallyStarted ??
+        DashboardTripState.select(trips, DateTime.now()) ??
+        trips.firstOrNull;
+    final review = queue.where((row) => row['status'] == 'review').length;
+    final syncLabel = _syncing
+        ? 'Syncing'
+        : review > 0 ||
+              (queue.isNotEmpty &&
+                  _cacheState == OfflineCacheState.refreshFailed)
+        ? 'Failed'
+        : queue.isNotEmpty
+        ? 'Pending'
+        : actions.isNotEmpty
+        ? 'Synced'
+        : 'No pending actions';
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      appBar: AppBar(
+        title: const Text('Offline Trips'),
+        backgroundColor: AppColors.glassFill,
+      ),
+      body: ShellAtmosphere(
+        child: SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_message != null)
+                    Text(
+                      _message!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  if (data == null)
+                    GlassCard(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            _creating
+                                ? 'Set an offline passphrase of at least 10 characters.'
+                                : 'Enter your offline passphrase. First-time setup requires signing in online.',
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _passphrase,
+                            obscureText: true,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            decoration: const InputDecoration(
+                              labelText: 'Offline passphrase',
+                            ),
+                            onSubmitted: (_) {
+                              if (!_busy && !_checkingEnrollment) {
+                                unawaited(_open());
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton(
+                            onPressed: _busy || _checkingEnrollment
+                                ? null
+                                : _open,
+                            child: Text(
+                              _busy
+                                  ? 'Please wait...'
+                                  : _creating
+                                  ? 'Enable offline access'
+                                  : 'Unlock trips',
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else ...[
+                    Text(
+                      _cacheState.label,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    if (_cacheState.warning case final String warning)
+                      Text(warning),
+                    const SizedBox(height: 12),
+                    if (_busy) const LinearProgressIndicator(),
+                    if (selected != null)
+                      _tripCard(selected, queue, true)
+                    else
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text('No cached assigned trips'),
+                      ),
+                    if (trips.length > 1)
+                      ExpansionTile(
+                        title: const Text('Other saved trips'),
+                        children: [
+                          for (final trip in trips.where(
+                            (row) => row != selected,
+                          ))
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: _tripCard(trip, queue, false),
+                            ),
+                        ],
+                      ),
+                    const SizedBox(height: 12),
+                    if (_syncing) const LinearProgressIndicator(),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: Text('Trip action sync: $syncLabel'),
+                      subtitle: Text(
+                        '${queue.length} pending / $review need review',
+                      ),
+                      children: [
+                        Text(
+                          "Last cache update: ${_time(data['last_sync_at'])}",
+                        ),
+                        Text(
+                          "Offline access expires ${_time(data['expires_at'])}",
+                        ),
+                        const Text(
+                          'Saved actions retry automatically when the server is available.',
+                        ),
+                        TextButton(
+                          onPressed: _syncing
+                              ? null
+                              : () => _sync(refresh: true),
+                          child: const Text('Check for updates'),
+                        ),
+                        for (final action in queue)
+                          ListTile(
+                            title: Text(
+                              "Trip #${action['trip_id']} / ${OfflineTrips.actions[action['sequence']]}",
+                            ),
+                            subtitle: Text(
+                              action['status'] == 'review'
+                                  ? "Needs review: ${action['review_reason']} Contact your administrator."
+                                  : "Saved on this phone / ${_time(action['occurred_at'])}",
+                            ),
+                          ),
+                        for (final action in actions.reversed.take(8))
+                          ListTile(
+                            title: Text(
+                              "Trip #${action['trip_id']} / ${OfflineTrips.actions[action['sequence']]} synced",
+                            ),
+                            subtitle: Text(
+                              "Occurred: ${_time(action['occurred_at'])}\n"
+                              "${action['receipt_at'] == null ? 'Synced on this device' : 'Server received'}: "
+                              "${_time(action['receipt_at'] ?? action['synchronized_at'])}",
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (queue.any((row) => row['sequence'] == 4))
+                      const Text(
+                        'Trip completion is pending. Keep the tracker powered on until GPS upload is confirmed.',
+                      ),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: const Text('Saved trip history'),
+                      children: [
+                        if (history.isEmpty)
+                          const ListTile(
+                            title: Text(
+                              'No completed trips saved on this phone',
+                            ),
+                          ),
+                        for (final trip in history)
+                          ExpansionTile(
+                            title: Text(
+                              "Trip #${trip['trip_id']} / ${trip['destination'] ?? 'Completed'}",
+                            ),
+                            subtitle: Text(
+                              "Synced / ${_time(trip['occurred_at'])}",
+                            ),
+                            children: [
+                              if (trip['vehicle'] != null)
+                                Text("Vehicle: ${trip['vehicle']}"),
+                              if (trip['purpose'] != null)
+                                Text("Purpose: ${trip['purpose']}"),
+                              if (trip['started_at'] != null)
+                                Text("Started: ${_time(trip['started_at'])}"),
+                              Text("Completed: ${_time(trip['occurred_at'])}"),
+                              TextButton(
+                                onPressed: () =>
+                                    _showTracking(trip['trip_id'] as int),
+                                child: const Text('Tracker status'),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+                    if (_trackedTrip != null) ...[
+                      Text(
+                        'Tracker status for trip #$_trackedTrip',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      _trackerDetails(),
+                    ],
+                    if (offlineRows(data['notifications']).isNotEmpty)
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('Saved notifications'),
+                        children: [
+                          for (final notice in offlineRows(
+                            data['notifications'],
+                          ))
+                            ListTile(
+                              title: Text("${notice['message']}"),
+                              subtitle: Text(_time(notice['created_at'])),
+                            ),
+                        ],
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

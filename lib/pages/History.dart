@@ -1,3 +1,5 @@
+import '../services/offline_trips.dart';
+import '../services/auth_service.dart';
 import '../widgets/app_notification.dart';
 import '../widgets/skeleton_widgets.dart';
 import 'dart:async';
@@ -62,6 +64,7 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   // Search and pagination state
   final _searchController = TextEditingController();
   String _searchQuery = '';
+  Timer? _searchDebounce;
   int _currentPage = 1;
   int _lastPage = 1;
   int _totalRecords = 0;
@@ -97,6 +100,7 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    _searchDebounce?.cancel();
     _searchController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -113,12 +117,22 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
 
     try {
+      final token = await AuthService.getToken();
       final rawTrips = await TripService.getMyTrips(
         status: 'completed',
         search: _searchQuery.isEmpty ? null : _searchQuery,
         page: _currentPage,
         perPage: _perPage,
       );
+      if (token != null) {
+        unawaited(
+          OfflineTrips.instance.cacheCompletedTrips(rawTrips, token).catchError(
+            (Object _) {
+              // Secure cache availability should not block the online history.
+            },
+          ),
+        );
+      }
       final nextTrips = rawTrips.map(_tripFromApi).toList();
 
       // For now, set simple pagination values since backend returns list
@@ -288,7 +302,8 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         ? ListView.builder(
                             padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
                             itemCount: 5,
-                            itemBuilder: (context, index) => SkeletonWidgets.tripCard(),
+                            itemBuilder: (context, index) =>
+                                SkeletonWidgets.tripCard(),
                           )
                         : filteredTrips.isEmpty
                         ? _buildEmptyState()
@@ -322,12 +337,13 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               child: TextField(
                 controller: _searchController,
                 onChanged: (value) {
-                  // Debounce search - wait 500ms after user stops typing
-                  Future.delayed(const Duration(milliseconds: 500), () {
-                    if (_searchController.text == value) {
-                      _onSearchChanged(value);
-                    }
-                  });
+                  _searchDebounce?.cancel();
+                  _searchDebounce = Timer(
+                    const Duration(milliseconds: 500),
+                    () {
+                      if (mounted) _onSearchChanged(value);
+                    },
+                  );
                 },
                 decoration: const InputDecoration(
                   hintText: 'Search trips...',
@@ -346,6 +362,7 @@ class _HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               IconButton(
                 icon: const Icon(Icons.clear, size: 18),
                 onPressed: () {
+                  _searchDebounce?.cancel();
                   _searchController.clear();
                   _onSearchChanged('');
                 },
